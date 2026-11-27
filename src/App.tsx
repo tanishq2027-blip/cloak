@@ -10,10 +10,10 @@ import { DiffViewer } from '@/components/diff/DiffViewer';
 import { PrivacyIntelligenceView } from '@/components/intelligence/PrivacyIntelligenceView';
 import { PrivacyAuditView } from '@/components/audit/PrivacyAuditView';
 import { CustomRuleBuilderView } from '@/components/rules/CustomRuleBuilderView';
-import { CloakAIPanel } from '@/components/ai/CloakAIPanel';
+import { CloakAIPanel, WELCOME_CHAT_MESSAGE } from '@/components/ai/CloakAIPanel';
 import { SanitizationResult } from '@/types/audit';
 import { CustomRule } from '@/types/rules';
-import { AIActivityLogEntry } from '@/types/ai';
+import { AIActivityLogEntry, AIChatMessage } from '@/types/ai';
 import { DocumentHistoryEntry } from '@/db/schema';
 import {
   getAllDocumentHistory,
@@ -29,13 +29,53 @@ import {
 } from '@/db/repository';
 import { cloakAIClient } from '@/ai/client';
 
+const API_KEY_STORAGE_KEY = 'cloak-gemini-api-key';
+const CHAT_SESSION_STORAGE_KEY = 'cloak-ai-chat-history';
+
+function readStoredApiKey(): string {
+  try {
+    return localStorage.getItem(API_KEY_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function readStoredChatMessages(): AIChatMessage[] {
+  try {
+    const raw = sessionStorage.getItem(CHAT_SESSION_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return [WELCOME_CHAT_MESSAGE];
+}
+
 export const AppContent: React.FC = () => {
   const [activeSection, setActiveSection] = useState<ActiveNavSection>('landing');
   const [currentResult, setCurrentResult] = useState<SanitizationResult | null>(null);
   const [customRules, setCustomRules] = useState<CustomRule[]>([]);
   const [history, setHistory] = useState<DocumentHistoryEntry[]>([]);
   const [aiLogs, setAiLogs] = useState<AIActivityLogEntry[]>([]);
-  const [apiKey, setApiKey] = useState<string>('');
+  const [apiKey, setApiKey] = useState<string>(() => {
+    const initial = readStoredApiKey();
+    if (initial) cloakAIClient.setApiKey(initial);
+    return initial;
+  });
+  const [aiMessages, setAiMessages] = useState<AIChatMessage[]>(readStoredChatMessages);
+
+  // Persist chat turns in sessionStorage across tab switches and reloads
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, JSON.stringify(aiMessages.slice(-30)));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [aiMessages]);
 
   // Initial load from IndexedDB
   useEffect(() => {
@@ -54,6 +94,11 @@ export const AppContent: React.FC = () => {
         if (prefs.geminiApiKey) {
           setApiKey(prefs.geminiApiKey);
           cloakAIClient.setApiKey(prefs.geminiApiKey);
+          try {
+            localStorage.setItem(API_KEY_STORAGE_KEY, prefs.geminiApiKey);
+          } catch {
+            // Ignore
+          }
         }
       } catch (e) {
         console.warn('Failed to load initial data from IndexedDB:', e);
@@ -65,7 +110,6 @@ export const AppContent: React.FC = () => {
   const handleSanitizationComplete = async (result: SanitizationResult) => {
     setCurrentResult(result);
 
-    // Build category map
     const categoriesMap: Record<string, number> = {};
     result.entities.forEach((e) => {
       if (!e.excluded) {
@@ -73,7 +117,6 @@ export const AppContent: React.FC = () => {
       }
     });
 
-    // Save metadata ONLY into local IndexedDB
     const historyEntry: DocumentHistoryEntry = {
       id: result.id,
       documentHash: result.verification.documentHash,
@@ -124,8 +167,29 @@ export const AppContent: React.FC = () => {
   };
 
   const handleSaveApiKey = async (key: string) => {
-    setApiKey(key);
-    await savePreferences({ geminiApiKey: key });
+    const trimmed = key.trim();
+    setApiKey(trimmed);
+    cloakAIClient.setApiKey(trimmed);
+    try {
+      if (trimmed) {
+        localStorage.setItem(API_KEY_STORAGE_KEY, trimmed);
+      } else {
+        localStorage.removeItem(API_KEY_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore
+    }
+    await savePreferences({ geminiApiKey: trimmed });
+  };
+
+  const handleResetAIChat = () => {
+    const fresh = [{ ...WELCOME_CHAT_MESSAGE, timestamp: Date.now() }];
+    setAiMessages(fresh);
+    try {
+      sessionStorage.removeItem(CHAT_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
   };
 
   return (
@@ -133,7 +197,6 @@ export const AppContent: React.FC = () => {
       {/* View Router */}
       <div className="relative min-h-screen flex flex-col">
         {activeSection === 'landing' ? (
-          /* Full Landing Page Experience */
           <LandingPage
             onLaunchApp={(targetView) => setActiveSection(targetView || 'workspace')}
             customRules={customRules}
@@ -141,9 +204,7 @@ export const AppContent: React.FC = () => {
             currentResult={currentResult}
           />
         ) : (
-          /* Connected App Experience */
           <div className="min-h-screen flex flex-col">
-            {/* Top Cloudflare-Style Header */}
             <Header
               activeView={activeSection}
               onSelectSection={setActiveSection}
@@ -151,7 +212,6 @@ export const AppContent: React.FC = () => {
               currentResult={currentResult}
             />
 
-            {/* Main Layout: Sidebar + View Container */}
             <div className="flex-1 flex overflow-hidden">
               <Sidebar
                 activeSection={activeSection}
@@ -254,6 +314,9 @@ export const AppContent: React.FC = () => {
                         onSaveAILog={handleSaveAILog}
                         apiKey={apiKey}
                         onSaveApiKey={handleSaveApiKey}
+                        messages={aiMessages}
+                        onMessagesChange={setAiMessages}
+                        onResetChat={handleResetAIChat}
                       />
                     </div>
                   )}

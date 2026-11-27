@@ -45,8 +45,14 @@ export const SanitizedAssessmentSummarySchema = z.object({
   redactionRecommendations: z.array(z.string().max(240)).max(6),
 });
 
+export const SanitizedChatTurnSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  text: z.string().min(1).max(2000),
+});
+
 export const SanitizedAIPayloadSchema = z.object({
   userPrompt: z.string().min(1).max(2000),
+  conversationHistory: z.array(SanitizedChatTurnSchema).max(10).optional(),
   context: z.object({
     activeRedactionMode: z.enum(['full_mask', 'partial_mask', 'pseudonymize']),
     detectedCategoryCounts: z.record(z.string(), z.number()),
@@ -68,6 +74,15 @@ export interface ProposedRule {
   pattern: string;
   sampleMatch: string;
   explanation: string;
+}
+
+export interface AIChatMessage {
+  id: string;
+  sender: 'user' | 'assistant';
+  text: string;
+  timestamp: number;
+  proposedRule?: ProposedRule;
+  modelUsed?: string;
 }
 
 export interface AIActivityLogEntry {

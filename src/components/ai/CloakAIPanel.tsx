@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles,
   Send,
@@ -10,13 +10,21 @@ import {
   AlertTriangle,
   Cpu,
   Check,
+  Trash2,
 } from 'lucide-react';
 import { SanitizationResult } from '@/types/audit';
 import { CustomRule } from '@/types/rules';
-import { AIActivityLogEntry, ProposedRule } from '@/types/ai';
+import { AIActivityLogEntry, AIChatMessage, ProposedRule } from '@/types/ai';
 import { cloakAIClient } from '@/ai/client';
 import { Button } from '@/components/common/Button';
 import { ChatMessageContent } from './ChatMessageContent';
+
+export const WELCOME_CHAT_MESSAGE: AIChatMessage = {
+  id: 'welcome',
+  sender: 'assistant',
+  text: `Hello! I am **CLOAK AI**, your client-side Privacy Intelligence Assistant.\n\n🔒 **Guaranteed Zero-PII Boundary**: I only receive sanitized text, entity counts, heatmaps, and rule schemas through a strict Zod validation guard. Your raw documents never leave your machine.\n\nHow can I help you? You can ask me to:\n- **Explain detections & heatmaps** (e.g., "Why is my document classified as high risk?")\n- **Reduce re-identification risk** (e.g., "How can I generalize indirect attributes?")\n- **Recommend redaction modes** for your sharing scenario\n- **Propose a custom rule** (e.g., "Write a regex for Employee IDs EMP-12345")`,
+  timestamp: Date.now(),
+};
 
 export interface CloakAIPanelProps {
   result: SanitizationResult | null;
@@ -26,14 +34,9 @@ export interface CloakAIPanelProps {
   onSaveAILog: (entry: AIActivityLogEntry) => void;
   apiKey: string;
   onSaveApiKey: (key: string) => void;
-}
-
-interface ChatMessage {
-  id: string;
-  sender: 'user' | 'assistant';
-  text: string;
-  timestamp: number;
-  proposedRule?: ProposedRule;
+  messages?: AIChatMessage[];
+  onMessagesChange?: React.Dispatch<React.SetStateAction<AIChatMessage[]>>;
+  onResetChat?: () => void;
 }
 
 export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
@@ -44,6 +47,9 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
   onSaveAILog,
   apiKey,
   onSaveApiKey,
+  messages: controlledMessages,
+  onMessagesChange,
+  onResetChat,
 }) => {
   const [activeTab, setActiveTab] = useState<'chat' | 'logs'>('chat');
   const [inputPrompt, setInputPrompt] = useState('');
@@ -51,27 +57,31 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
   const [keyInput, setKeyInput] = useState(apiKey);
   const [isKeySaved, setIsKeySaved] = useState(Boolean(apiKey));
   const [showKeyEditor, setShowKeyEditor] = useState(!apiKey);
-  const [selectedModel, setSelectedModel] = useState<string>('auto');
+  const [selectedModel, setSelectedModel] = useState<string>(cloakAIClient.getSelectedModel());
   const [isTestingKey, setIsTestingKey] = useState(false);
   const [testStatus, setTestStatus] = useState<{ success: boolean; message: string } | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome',
-      sender: 'assistant',
-      text: `Hello! I am **CLOAK AI**, your client-side Privacy Intelligence Assistant.\n\n🔒 **Guaranteed Zero-PII Boundary**: I only receive sanitized text, entity counts, and rule schemas through a strict Zod validation guard. Your raw documents never leave your machine.\n\nHow can I help you? You can ask me to:\n- **Explain detections** (e.g., "Why was this PAN or card flagged?")\n- **Recommend redaction modes** for your sharing scenario\n- **Propose a custom rule** (e.g., "Write a regex for Project codes PRJ-001")\n- **Perform a privacy assessment** on your post-sanitization report`,
-      timestamp: Date.now(),
-    },
-  ]);
+  const [internalMessages, setInternalMessages] = useState<AIChatMessage[]>([WELCOME_CHAT_MESSAGE]);
+  const messages = controlledMessages ?? internalMessages;
+  const setMessages = onMessagesChange ?? setInternalMessages;
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (apiKey) {
       setKeyInput(apiKey);
       setIsKeySaved(true);
+      setShowKeyEditor(false);
       cloakAIClient.setApiKey(apiKey);
+    } else {
+      setIsKeySaved(false);
     }
   }, [apiKey]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, isLoading]);
 
   const handleSaveKey = (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,7 +89,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     onSaveApiKey(trimmed);
     cloakAIClient.setApiKey(trimmed);
     setIsKeySaved(Boolean(trimmed));
-    setShowKeyEditor(false);
+    setShowKeyEditor(!trimmed);
     setTestStatus(null);
   };
 
@@ -90,13 +100,15 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
   };
 
   const handleTestConnection = async () => {
-    if (!keyInput.trim()) {
+    const activeKey = keyInput.trim() || apiKey.trim();
+    if (!activeKey) {
+      setShowKeyEditor(true);
       alert('Please enter a Google Gemini API Key first.');
       return;
     }
     setIsTestingKey(true);
     setTestStatus(null);
-    cloakAIClient.setApiKey(keyInput.trim());
+    cloakAIClient.setApiKey(activeKey);
     cloakAIClient.setSelectedModel(selectedModel);
 
     try {
@@ -115,22 +127,44 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     }
   };
 
+  const handleClearChat = () => {
+    setLastFailedPrompt(null);
+    if (onResetChat) {
+      onResetChat();
+    } else {
+      setMessages([{ ...WELCOME_CHAT_MESSAGE, timestamp: Date.now() }]);
+    }
+  };
+
   const handleSendPrompt = async (promptToSend?: string) => {
     const prompt = (promptToSend || inputPrompt).trim();
     if (!prompt || isLoading) return;
 
-    if (!cloakAIClient.hasApiKey() && !apiKey) {
+    const effectiveKey = keyInput.trim() || apiKey.trim();
+    if (!cloakAIClient.hasApiKey() && effectiveKey) {
+      cloakAIClient.setApiKey(effectiveKey);
+    }
+
+    if (!cloakAIClient.hasApiKey()) {
       setShowKeyEditor(true);
-      alert('Please configure your Google Gemini API key to use the AI assistant.');
       return;
     }
 
-    const userMsg: ChatMessage = {
+    const userMsg: AIChatMessage = {
       id: `msg_user_${Date.now()}`,
       sender: 'user',
       text: prompt,
       timestamp: Date.now(),
     };
+
+    // Build recent multi-turn sanitized conversation history (exclude welcome & errors)
+    const recentHistory = messages
+      .filter((m) => m.id !== 'welcome' && !m.id.startsWith('msg_err_'))
+      .slice(-8)
+      .map((m) => ({
+        role: m.sender,
+        text: m.text.slice(0, 1800),
+      }));
 
     setMessages((prev) => [...prev, userMsg]);
     setInputPrompt('');
@@ -195,6 +229,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
 
       const aiResponse = await cloakAIClient.queryPrivacyIntelligence({
         userPrompt: prompt,
+        conversationHistory: recentHistory,
         context: {
           activeRedactionMode: result?.redactionMode || 'full_mask',
           detectedCategoryCounts: categoryCounts,
@@ -208,12 +243,13 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
         },
       });
 
-      const assistantMsg: ChatMessage = {
+      const assistantMsg: AIChatMessage = {
         id: `msg_ai_${Date.now()}`,
         sender: 'assistant',
         text: aiResponse.text,
         timestamp: Date.now(),
         proposedRule: aiResponse.proposedRule,
+        modelUsed: aiResponse.modelUsed,
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
@@ -286,11 +322,23 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono font-semibold rounded-full bg-[#EDF5F0] text-[#3D7A5A] border border-[#3D7A5A]/20">
             <Lock className="w-3 h-3" />
             Zero-PII Guard Active
           </span>
+
+          {messages.length > 1 && (
+            <button
+              type="button"
+              onClick={handleClearChat}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-[#FAF9F6] text-[#57534E] hover:text-[#B9382C] border border-[#E5E2DC] text-xs transition-colors"
+              title="Clear conversation history"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Reset Chat</span>
+            </button>
+          )}
 
           {/* Tab Switcher */}
           <div className="flex bg-white p-0.5 rounded-md border border-[#E5E2DC] text-xs">
@@ -332,10 +380,12 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
             onChange={(e) => handleModelChange(e.target.value)}
             className="px-2.5 py-1 bg-white border border-[#E5E2DC] rounded-md text-xs text-[#1C1917] focus:outline-none focus:border-[#C85A32] cursor-pointer"
           >
-            <option value="auto">Auto-Detect (Recommended: v1 Flash)</option>
-            <option value="gemini-1.5-flash">Gemini 1.5 Flash (v1 Stable)</option>
-            <option value="gemini-2.0-flash">Gemini 2.0 Flash (Next-Gen)</option>
-            <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
+            <option value="auto">Auto-Detect (Recommended: ListModels)</option>
+            <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+            <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
+            <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite</option>
+            <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
+            <option value="gemini-1.5-flash">Gemini 1.5 Flash (Legacy)</option>
           </select>
 
           {testStatus && (
@@ -466,9 +516,9 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                           {msg.text.replace(/^⚠️ Error: /, '')}
                         </p>
                         <div className="p-3 bg-white rounded-md border border-[#E5E2DC] text-xs text-[#57534E] space-y-1">
-                          <p className="font-semibold text-[#1C1917]">Diagnostic Auto-Fix:</p>
+                          <p className="font-semibold text-[#1C1917]">Diagnostic Guidance:</p>
                           <p>
-                            We have updated your model routing to use the stable <span className="font-mono text-[#3D7A5A]">v1</span> endpoint and added next-generation fallback models.
+                            CLOAK automatically queries Google&apos;s <span className="font-mono text-[#3D7A5A]">ListModels</span> API for active models on your key. If you hit a rate limit or key error, click Test Connection above or switch to <span className="font-mono text-[#1C1917]">Auto-Detect</span>.
                           </p>
                         </div>
                         {lastFailedPrompt && (
@@ -517,14 +567,17 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                     )}
 
                     <div
-                      className={`text-[10px] text-right font-mono pt-1 ${
+                      className={`text-[10px] font-mono pt-1 flex items-center justify-between gap-3 ${
                         isUser ? 'text-white/75' : 'text-[#57534E]/70'
                       }`}
                     >
-                      {new Date(msg.timestamp).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
+                      <span>{msg.modelUsed ? msg.modelUsed : ''}</span>
+                      <span>
+                        {new Date(msg.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -542,6 +595,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                 </div>
               </div>
             )}
+            <div ref={messagesEndRef} />
           </div>
 
           {/* Quick Starter Prompts */}
