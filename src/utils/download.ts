@@ -8,21 +8,55 @@ export interface DownloadCloakedFileOptions {
 }
 
 /**
- * Downloads the cloaked (sanitized) file to the user's device locally
- * Preserves the original file extension and appends '_cloaked'
+ * Triggers a local browser download using an in-memory Blob URL without server transit.
+ */
+export function triggerBrowserDownload(
+  content: string,
+  fileName: string,
+  mimeType: string = 'text/plain'
+): void {
+  const blob = new Blob([content], { type: `${mimeType};charset=utf-8;` });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Reads a user-selected browser File as UTF-8 text inside local memory.
+ */
+export function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      resolve(typeof event.target?.result === 'string' ? event.target.result : '');
+    };
+    reader.onerror = () => {
+      reject(new Error(`Failed to read local file "${file.name}"`));
+    };
+    reader.readAsText(file);
+  });
+}
+
+/**
+ * Downloads the cloaked (sanitized) file to the user's device locally.
+ * Preserves compatible original extensions and appends '_cloaked'.
+ * Returns true if a download was initiated, or false if input text was empty.
  */
 export function downloadCloakedFile({
   text,
   originalFileName,
   format = 'txt',
   metadata,
-}: DownloadCloakedFileOptions): void {
+}: DownloadCloakedFileOptions): boolean {
   if (!text) {
-    alert('No sanitized text available to download.');
-    return;
+    return false;
   }
 
-  // Derive target filename
   let baseName = 'document';
   let ext = format;
 
@@ -31,7 +65,6 @@ export function downloadCloakedFile({
     if (match) {
       baseName = match[1];
       if (match[2] && format === 'txt') {
-        // If user didn't explicitly override format, keep original extension
         const origExt = match[2].slice(1).toLowerCase();
         if (['txt', 'csv', 'json', 'log'].includes(origExt)) {
           ext = origExt as 'txt' | 'csv' | 'json';
@@ -41,7 +74,6 @@ export function downloadCloakedFile({
   }
 
   const finalFileName = `${baseName}_cloaked.${ext}`;
-
   let contentToDownload = text;
   let mimeType = 'text/plain';
 
@@ -66,19 +98,12 @@ export function downloadCloakedFile({
     mimeType = 'text/csv';
   }
 
-  const blob = new Blob([contentToDownload], { type: `${mimeType};charset=utf-8;` });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = finalFileName;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerBrowserDownload(contentToDownload, finalFileName, mimeType);
+  return true;
 }
 
 /**
- * Downloads a structured privacy audit report in JSON, CSV, or Markdown
+ * Downloads a structured privacy audit report in JSON, CSV, or Markdown.
  */
 export function downloadAuditReport(
   result: SanitizationResult,
@@ -111,7 +136,6 @@ export function downloadAuditReport(
     mime = 'text/csv';
     ext = 'csv';
   } else {
-    // Markdown report
     content = `# CLOAK — Privacy Sanitization Audit Report
 **Document:** ${result.fileName || 'Untitled Document'}
 **Audit ID:** ${result.id}
@@ -149,13 +173,5 @@ ${result.entities
     ext = 'md';
   }
 
-  const blob = new Blob([content], { type: `${mime};charset=utf-8;` });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${baseName}_audit_report.${ext}`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerBrowserDownload(content, `${baseName}_audit_report.${ext}`, mime);
 }

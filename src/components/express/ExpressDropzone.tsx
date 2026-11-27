@@ -5,6 +5,7 @@ import {
   Copy,
   Check,
   ShieldCheck,
+  ShieldAlert,
   Sparkles,
   GitCompare,
   FileCheck2,
@@ -12,12 +13,13 @@ import {
   RotateCcw,
   Bot,
   Flame,
+  AlertTriangle,
 } from 'lucide-react';
 import { RedactionMode } from '@/types/pii';
 import { CustomRule } from '@/types/rules';
 import { SanitizationResult } from '@/types/audit';
 import { sanitizerWorkerClient } from '@/workers/worker-client';
-import { downloadCloakedFile } from '@/utils/download';
+import { downloadCloakedFile, readFileAsText } from '@/utils/download';
 import { ENTERPRISE_SAMPLE_DOCUMENT } from '@/sample-data/enterprise-sample';
 import { Button } from '@/components/common/Button';
 
@@ -28,6 +30,12 @@ export interface ExpressDropzoneProps {
   initialResult?: SanitizationResult | null;
   className?: string;
 }
+
+const MODE_LABELS: Record<RedactionMode, string> = {
+  full_mask: 'Full Mask',
+  partial_mask: 'Partial Mask',
+  pseudonymize: 'Pseudonymize',
+};
 
 export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
   customRules,
@@ -44,17 +52,21 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
   const [format, setFormat] = useState<'txt' | 'csv' | 'json'>('txt');
   const [textInput, setTextInput] = useState('');
   const [showTextInput, setShowTextInput] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const processText = async (text: string, fileName?: string) => {
     if (!text.trim() || isProcessing) return;
 
     setIsProcessing(true);
+    setErrorMessage(null);
     try {
       const sanitized = await sanitizerWorkerClient.runSanitization({
         id: `san_${Date.now()}`,
         text,
-        fileName: fileName || (text === ENTERPRISE_SAMPLE_DOCUMENT ? 'enterprise_incident.txt' : 'document.txt'),
+        fileName:
+          fileName ||
+          (text === ENTERPRISE_SAMPLE_DOCUMENT ? 'enterprise_incident.txt' : 'document.txt'),
         mode,
         customRules,
         excludedEntityIds: [],
@@ -63,46 +75,48 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
       setResult(sanitized);
       onSanitizationComplete(sanitized);
     } catch (err) {
-      alert(`Sanitization error: ${err instanceof Error ? err.message : 'Processing failed'}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Sanitization processing failed');
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  const handleFileLoad = async (file: File) => {
+    try {
+      const content = await readFileAsText(file);
+      if (content) {
+        await processText(content, file.name);
+      } else {
+        setErrorMessage(`File "${file.name}" appears to be empty.`);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to read local file');
     }
   };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      const file = e.dataTransfer.files[0];
-      readFileAndRun(file);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void handleFileLoad(file);
     }
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      const file = e.target.files[0];
-      readFileAndRun(file);
+    const file = e.target.files?.[0];
+    if (file) {
+      void handleFileLoad(file);
     }
   };
 
-  const readFileAndRun = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const content = e.target?.result as string;
-      if (content) {
-        processText(content, file.name);
-      }
-    };
-    reader.readAsText(file);
-  };
-
   const handleLoadSample = () => {
-    processText(ENTERPRISE_SAMPLE_DOCUMENT, 'enterprise_incident.txt');
+    void processText(ENTERPRISE_SAMPLE_DOCUMENT, 'enterprise_incident.txt');
   };
 
   const handlePasteSubmit = () => {
     if (textInput.trim()) {
-      processText(textInput.trim(), 'pasted_document.txt');
+      void processText(textInput.trim(), 'pasted_document.txt');
       setTextInput('');
       setShowTextInput(false);
     }
@@ -128,10 +142,32 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
   const handleReset = () => {
     setResult(null);
     setTextInput('');
+    setErrorMessage(null);
   };
+
+  const redactedCount = result ? result.entities.filter((e) => !e.excluded).length : 0;
 
   return (
     <div className={`relative ${className}`}>
+      {errorMessage && (
+        <div
+          role="alert"
+          className="mb-3 px-4 py-2.5 rounded-md bg-[#FCEEEC] border border-[#B9382C]/25 text-xs text-[#B9382C] flex items-center justify-between gap-3"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {errorMessage}
+          </span>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="text-[11px] font-mono underline hover:text-[#1C1917]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {!result ? (
         /* State 1: Clean Bordered Drop & Quick Run Zone */
         <div
@@ -147,7 +183,6 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
               : 'border-[#D1CCC2] hover:border-[#C85A32]/60'
           }`}
         >
-          {/* Top Bar: Compact 3-Button Segmented Control & Sample Data */}
           <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
             <div className="flex items-center gap-2.5">
               <span className="text-xs font-mono font-semibold uppercase tracking-wider text-[#57534E]">
@@ -165,7 +200,7 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
                         : 'text-[#57534E] hover:text-[#1C1917]'
                     }`}
                   >
-                    {m === 'full_mask' ? 'Full Mask' : m === 'partial_mask' ? 'Partial Mask' : 'Pseudonymize'}
+                    {MODE_LABELS[m]}
                   </button>
                 ))}
               </div>
@@ -182,7 +217,6 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
             </button>
           </div>
 
-          {/* Center Drop Target */}
           {showTextInput ? (
             <div className="space-y-4">
               <textarea
@@ -260,7 +294,6 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
             </div>
           )}
 
-          {/* Bottom Security Assurance */}
           <div className="mt-4 pt-4 border-t border-[#E5E2DC] flex items-center justify-between text-xs font-mono text-[#57534E]">
             <span className="flex items-center gap-1.5 text-[#3D7A5A]">
               <ShieldCheck className="w-4 h-4" />
@@ -272,19 +305,40 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
       ) : (
         /* State 2: Crisp One-Click Cloaked Result Card */
         <div className="bg-white rounded-lg p-6 md:p-8 space-y-6 border border-[#E5E2DC] shadow-card animate-fade-in">
-          {/* Top Status Header */}
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-md bg-[#EDF5F0] border border-[#3D7A5A]/20 flex items-center justify-center text-[#3D7A5A]">
-                <ShieldCheck className="w-6 h-6 stroke-[2.2]" />
+              <div
+                className={`w-10 h-10 rounded-md border flex items-center justify-center ${
+                  result.verification.verifiedClean
+                    ? 'bg-[#EDF5F0] border-[#3D7A5A]/20 text-[#3D7A5A]'
+                    : 'bg-[#FCEEEC] border-[#B9382C]/20 text-[#B9382C]'
+                }`}
+              >
+                {result.verification.verifiedClean ? (
+                  <ShieldCheck className="w-6 h-6 stroke-[2.2]" />
+                ) : (
+                  <ShieldAlert className="w-6 h-6 stroke-[2.2]" />
+                )}
               </div>
               <div>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-[#EDF5F0] text-[#3D7A5A] border border-[#3D7A5A]/25 uppercase tracking-wide">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#3D7A5A]" />
-                  SANITIZATION VERIFIED • 0 PII REMAINING
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold border uppercase tracking-wide ${
+                    result.verification.verifiedClean
+                      ? 'bg-[#EDF5F0] text-[#3D7A5A] border-[#3D7A5A]/25'
+                      : 'bg-[#FCEEEC] text-[#B9382C] border-[#B9382C]/25'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      result.verification.verifiedClean ? 'bg-[#3D7A5A]' : 'bg-[#B9382C]'
+                    }`}
+                  />
+                  {result.verification.verifiedClean
+                    ? 'SANITIZATION VERIFIED • 0 PII REMAINING'
+                    : `REVIEW NEEDED • ${result.verification.totalRemainingMatches} MATCHES REMAINING`}
                 </span>
                 <p className="text-xs text-[#57534E] mt-1">
-                  {result.entities.filter((e) => !e.excluded).length} sensitive entities redacted in{' '}
+                  {redactedCount} sensitive entities redacted in{' '}
                   <span className="font-mono font-medium text-[#1C1917]">
                     {result.processingTimeMs.toFixed(1)} ms
                   </span>
@@ -302,7 +356,6 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
             </button>
           </div>
 
-          {/* Excerpt Snippet Preview */}
           <div className="p-4 rounded-md bg-[#FAF9F6] border border-[#E5E2DC] space-y-2">
             <div className="flex items-center justify-between text-[11px] font-mono text-[#57534E]">
               <span>Preview: {result.fileName || 'sanitized_document'}</span>
@@ -314,7 +367,6 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
             </pre>
           </div>
 
-          {/* Primary Action: Download Cloaked File + Format Selector */}
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <Button
               variant="primary"
@@ -347,11 +399,8 @@ export const ExpressDropzone: React.FC<ExpressDropzoneProps> = ({
             </Button>
           </div>
 
-          {/* Quiet Text Handoff Links */}
           <div className="pt-4 border-t border-[#E5E2DC] flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-[#57534E]">
-              Inspect or continue workflow:
-            </span>
+            <span className="text-xs text-[#57534E]">Inspect or continue workflow:</span>
             <div className="flex flex-wrap items-center gap-4 text-xs font-medium">
               <button
                 type="button"

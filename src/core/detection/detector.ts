@@ -10,7 +10,7 @@ import {
 } from './patterns';
 import { extractContextualPII } from './context-ner';
 import { resolveOverlappingSpans } from './overlap';
-import { PIIEntity, DetectionStats, PIICategory } from '@/types/pii';
+import { PIIEntity, DetectionStats, createEmptyCategoryCounts } from '@/types/pii';
 import { CustomRule } from '@/types/rules';
 
 export interface DetectionResult {
@@ -22,31 +22,20 @@ export interface DetectPIIOptions {
   enableContextual?: boolean;
 }
 
-export function detectPII(
-  text: string,
-  customRules: CustomRule[] = [],
-  options: DetectPIIOptions = { enableContextual: true }
-): DetectionResult {
-  const startTime = performance.now();
-  const rawMatches: RawMatch[] = [];
+const PATTERN_EXTRACTORS = [
+  extractEmailMatches,
+  extractPANMatches,
+  extractAadhaarMatches,
+  extractCreditCardMatches,
+  extractPhoneMatches,
+  extractIPv4Matches,
+  extractIPv6Matches,
+];
 
-  // 1. Mandatory Core Pattern + Checksum Categories
-  rawMatches.push(
-    ...extractEmailMatches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const })),
-    ...extractPANMatches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const })),
-    ...extractAadhaarMatches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const })),
-    ...extractCreditCardMatches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const })),
-    ...extractPhoneMatches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const })),
-    ...extractIPv4Matches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const })),
-    ...extractIPv6Matches(text).map((m) => ({ ...m, detectionSource: 'pattern' as const }))
-  );
+/** Executes enabled user-defined custom regex rules with zero-width match guards. */
+function extractCustomRuleMatches(text: string, customRules: CustomRule[]): RawMatch[] {
+  const matches: RawMatch[] = [];
 
-  // 2. Context-Aware Local NER & Multi-Language Detection (EN / HI / Hinglish)
-  if (options.enableContextual !== false) {
-    rawMatches.push(...extractContextualPII(text));
-  }
-
-  // 3. Custom User-Defined Rules
   for (const rule of customRules) {
     if (!rule.enabled) continue;
 
@@ -56,54 +45,64 @@ export function detectPII(
       let match: RegExpExecArray | null;
 
       while ((match = regex.exec(text)) !== null) {
-        const val = match[0];
-        if (val.length > 0) {
-          rawMatches.push({
+        const value = match[0];
+        if (value.length > 0) {
+          matches.push({
             category: 'custom',
             ruleName: rule.name,
-            value: val,
+            value,
             startIndex: match.index,
-            endIndex: match.index + val.length,
+            endIndex: match.index + value.length,
             confidence: rule.confidence,
             detectionSource: 'custom',
             reason: rule.description || `Matched custom organization rule '${rule.name}'`,
             validationDetails: { algorithm: 'regex', checksumPassed: true },
           });
         }
+        // Prevent infinite loop when a custom pattern matches an empty string
         if (match.index === regex.lastIndex) {
           regex.lastIndex++;
         }
       }
-    } catch (e) {
-      console.warn(`Failed to execute custom rule '${rule.name}':`, e);
+    } catch (err) {
+      console.warn(`Failed to execute custom rule '${rule.name}':`, err);
     }
   }
 
-  // 4. Resolve overlapping spans (verified pattern / higher confidence / longest span wins)
+  return matches;
+}
+
+/**
+ * Runs the full client-side PII detection pipeline:
+ * deterministic patterns/checksums, contextual NER, and custom regex rules,
+ * followed by overlap resolution and category statistics aggregation.
+ */
+export function detectPII(
+  text: string,
+  customRules: CustomRule[] = [],
+  options: DetectPIIOptions = { enableContextual: true }
+): DetectionResult {
+  const startTime = performance.now();
+  const rawMatches: RawMatch[] = [];
+
+  for (const extractor of PATTERN_EXTRACTORS) {
+    for (const match of extractor(text)) {
+      rawMatches.push({ ...match, detectionSource: 'pattern' });
+    }
+  }
+
+  if (options.enableContextual !== false) {
+    rawMatches.push(...extractContextualPII(text));
+  }
+
+  if (customRules.length > 0) {
+    rawMatches.push(...extractCustomRuleMatches(text, customRules));
+  }
+
   const resolvedEntities = resolveOverlappingSpans(rawMatches);
   const elapsed = performance.now() - startTime;
 
-  // 5. Compute comprehensive stats
-  const byCategory: Record<PIICategory, number> = {
-    email: 0,
-    phone: 0,
-    ipv4: 0,
-    ipv6: 0,
-    pan: 0,
-    aadhaar: 0,
-    credit_card: 0,
-    person: 0,
-    address: 0,
-    organization: 0,
-    dob: 0,
-    medical_info: 0,
-    employee_id: 0,
-    passport: 0,
-    family_info: 0,
-    education: 0,
-    custom: 0,
-  };
-
+  const byCategory = createEmptyCategoryCounts();
   const byConfidence: DetectionStats['byConfidence'] = {
     high: 0,
     medium: 0,

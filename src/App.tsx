@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { ThemeProvider } from '@/context/ThemeContext';
 import { Header } from '@/components/layout/Header';
 import { Sidebar, ActiveNavSection } from '@/components/layout/Sidebar';
 import { LandingPage } from '@/components/landing/LandingPage';
@@ -13,6 +12,7 @@ import { CustomRuleBuilderView } from '@/components/rules/CustomRuleBuilderView'
 import { CloakAIPanel, WELCOME_CHAT_MESSAGE } from '@/components/ai/CloakAIPanel';
 import { SanitizationResult } from '@/types/audit';
 import { CustomRule } from '@/types/rules';
+import { createEmptyCategoryCounts } from '@/types/pii';
 import { AIActivityLogEntry, AIChatMessage } from '@/types/ai';
 import { DocumentHistoryEntry } from '@/db/schema';
 import {
@@ -44,40 +44,40 @@ function readStoredChatMessages(): AIChatMessage[] {
   try {
     const raw = sessionStorage.getItem(CHAT_SESSION_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw) as AIChatMessage[];
       if (Array.isArray(parsed) && parsed.length > 0) {
         return parsed;
       }
     }
   } catch {
-    // Ignore storage errors
+    // Ignore storage read errors and start with default greeting
   }
   return [WELCOME_CHAT_MESSAGE];
 }
 
-export const AppContent: React.FC = () => {
+export const App: React.FC = () => {
   const [activeSection, setActiveSection] = useState<ActiveNavSection>('landing');
   const [currentResult, setCurrentResult] = useState<SanitizationResult | null>(null);
-  const [customRules, setCustomRules] = useState<CustomRule[]>([]);
   const [history, setHistory] = useState<DocumentHistoryEntry[]>([]);
+  const [customRules, setCustomRules] = useState<CustomRule[]>([]);
   const [aiLogs, setAiLogs] = useState<AIActivityLogEntry[]>([]);
   const [apiKey, setApiKey] = useState<string>(() => {
-    const initial = readStoredApiKey();
-    if (initial) cloakAIClient.setApiKey(initial);
-    return initial;
+    const stored = readStoredApiKey();
+    if (stored) {
+      cloakAIClient.setApiKey(stored);
+    }
+    return stored;
   });
-  const [aiMessages, setAiMessages] = useState<AIChatMessage[]>(readStoredChatMessages);
+  const [aiMessages, setAiMessages] = useState<AIChatMessage[]>(() => readStoredChatMessages());
 
-  // Persist chat turns in sessionStorage across tab switches and reloads
   useEffect(() => {
     try {
-      sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, JSON.stringify(aiMessages.slice(-30)));
+      sessionStorage.setItem(CHAT_SESSION_STORAGE_KEY, JSON.stringify(aiMessages.slice(-40)));
     } catch {
-      // Ignore storage quota issues
+      // Ignore quota/private-mode storage errors
     }
   }, [aiMessages]);
 
-  // Initial load from IndexedDB
   useEffect(() => {
     async function loadInitialData() {
       try {
@@ -91,17 +91,18 @@ export const AppContent: React.FC = () => {
         setHistory(loadedHistory);
         setCustomRules(loadedRules);
         setAiLogs(loadedLogs);
+
         if (prefs.geminiApiKey) {
           setApiKey(prefs.geminiApiKey);
           cloakAIClient.setApiKey(prefs.geminiApiKey);
           try {
             localStorage.setItem(API_KEY_STORAGE_KEY, prefs.geminiApiKey);
           } catch {
-            // Ignore
+            // Ignore localStorage restrictions
           }
         }
-      } catch (e) {
-        console.warn('Failed to load initial data from IndexedDB:', e);
+      } catch (err) {
+        console.warn('Failed to load initial data from IndexedDB:', err);
       }
     }
     loadInitialData();
@@ -110,10 +111,10 @@ export const AppContent: React.FC = () => {
   const handleSanitizationComplete = async (result: SanitizationResult) => {
     setCurrentResult(result);
 
-    const categoriesMap: Record<string, number> = {};
-    result.entities.forEach((e) => {
-      if (!e.excluded) {
-        categoriesMap[e.category] = (categoriesMap[e.category] || 0) + 1;
+    const categoriesMap = createEmptyCategoryCounts();
+    result.entities.forEach((entity) => {
+      if (!entity.excluded) {
+        categoriesMap[entity.category] = (categoriesMap[entity.category] || 0) + 1;
       }
     });
 
@@ -128,7 +129,7 @@ export const AppContent: React.FC = () => {
       totalEntitiesSanitized: result.entities.filter((e) => !e.excluded).length,
       leaksRemaining: result.verification.totalRemainingMatches,
       verificationStatus: result.verification.verifiedClean ? 'passed' : 'failed',
-      categories: categoriesMap as any,
+      categories: categoriesMap,
       riskScorePre: result.verification.riskScorePre,
       riskScorePost: result.verification.riskScorePost,
     };
@@ -177,7 +178,7 @@ export const AppContent: React.FC = () => {
         localStorage.removeItem(API_KEY_STORAGE_KEY);
       }
     } catch {
-      // Ignore
+      // Ignore localStorage restrictions
     }
     await savePreferences({ geminiApiKey: trimmed });
   };
@@ -188,13 +189,12 @@ export const AppContent: React.FC = () => {
     try {
       sessionStorage.removeItem(CHAT_SESSION_STORAGE_KEY);
     } catch {
-      // Ignore
+      // Ignore storage errors
     }
   };
 
   return (
     <div className="relative min-h-screen bg-[#FAF9F6] text-[#1C1917] font-sans selection:bg-[#C85A32]/20 selection:text-[#1C1917] overflow-x-hidden">
-      {/* View Router */}
       <div className="relative min-h-screen flex flex-col">
         {activeSection === 'landing' ? (
           <LandingPage
@@ -327,14 +327,6 @@ export const AppContent: React.FC = () => {
         )}
       </div>
     </div>
-  );
-};
-
-export const App: React.FC = () => {
-  return (
-    <ThemeProvider>
-      <AppContent />
-    </ThemeProvider>
   );
 };
 

@@ -1,9 +1,13 @@
 import { detectPII } from '../detection/detector';
 import { calculateRiskScore } from './risk-score';
-import { PIIEntity, PIICategory, RedactionMode } from '@/types/pii';
+import { PIIEntity, PIICategory, RedactionMode, ALL_PII_CATEGORIES } from '@/types/pii';
 import { CustomRule } from '@/types/rules';
 import { CategoryVerification, VerificationResult, AuditReportData } from '@/types/audit';
 
+/**
+ * Computes a local SHA-256 hex digest of the input text, falling back to
+ * a 32-bit FNV-1a hash when Web Crypto is unavailable.
+ */
 export async function computeHash(text: string): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
     try {
@@ -12,11 +16,10 @@ export async function computeHash(text: string): Promise<string> {
       const hashArray = Array.from(new Uint8Array(hashBuffer));
       return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
     } catch {
-      // Fallback below
+      // Fall through to deterministic FNV-1a fallback when subtle crypto is blocked
     }
   }
 
-  // Fast simple 32-bit FNV-1a hash fallback if subtle crypto unavailable
   let hash = 2166136261;
   for (let i = 0; i < text.length; i++) {
     hash ^= text.charCodeAt(i);
@@ -25,6 +28,10 @@ export async function computeHash(text: string): Promise<string> {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+/**
+ * Re-scans sanitized text to verify zero detectable structured/contextual PII remains
+ * and produces per-category verification metrics plus pre/post risk scores.
+ */
 export async function verifySanitization(
   originalText: string,
   sanitizedText: string,
@@ -36,33 +43,11 @@ export async function verifySanitization(
   const timestamp = Date.now();
   const documentHash = await computeHash(originalText);
 
-  // Run the detection pipeline a second time on the sanitized text
   const secondPass = detectPII(sanitizedText, customRules);
   const remainingMatches = secondPass.entities;
 
-  // Build category verification map dynamically for all detected/active categories
-  const allCategories: PIICategory[] = [
-    'email',
-    'phone',
-    'pan',
-    'aadhaar',
-    'credit_card',
-    'ipv4',
-    'ipv6',
-    'person',
-    'address',
-    'organization',
-    'dob',
-    'medical_info',
-    'employee_id',
-    'passport',
-    'family_info',
-    'education',
-    'custom',
-  ];
-
   const categories = {} as Record<PIICategory, CategoryVerification>;
-  for (const cat of allCategories) {
+  for (const cat of ALL_PII_CATEGORIES) {
     categories[cat] = {
       category: cat,
       detectedCount: 0,
@@ -72,11 +57,10 @@ export async function verifySanitization(
     };
   }
 
-  for (const entity of originalEntities) {
-    if (!entity.excluded) {
-      categories[entity.category].detectedCount++;
-      categories[entity.category].sanitizedCount++;
-    }
+  const activeOriginals = originalEntities.filter((e) => !e.excluded);
+  for (const entity of activeOriginals) {
+    categories[entity.category].detectedCount++;
+    categories[entity.category].sanitizedCount++;
   }
 
   for (const remaining of remainingMatches) {
@@ -85,7 +69,7 @@ export async function verifySanitization(
   }
 
   const verifiedClean = remainingMatches.length === 0;
-  const riskScorePre = calculateRiskScore(originalEntities.filter((e) => !e.excluded));
+  const riskScorePre = calculateRiskScore(activeOriginals);
   const riskScorePost = calculateRiskScore(remainingMatches);
 
   return {
@@ -93,7 +77,7 @@ export async function verifySanitization(
     documentHash,
     timestamp,
     redactionMode: mode,
-    totalOriginalEntities: originalEntities.filter((e) => !e.excluded).length,
+    totalOriginalEntities: activeOriginals.length,
     totalRemainingMatches: remainingMatches.length,
     verifiedClean,
     categories,
@@ -103,6 +87,9 @@ export async function verifySanitization(
   };
 }
 
+/**
+ * Formats verification telemetry into a structured audit report payload.
+ */
 export function generateAuditReportData(
   verification: VerificationResult,
   documentName: string,

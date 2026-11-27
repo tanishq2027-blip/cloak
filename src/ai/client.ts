@@ -35,6 +35,99 @@ const PREFERRED_MODEL_ORDER = [
   'gemini-1.5-pro',
 ];
 
+const STATIC_FALLBACK_CANDIDATES: ModelCandidate[] = [
+  { model: 'gemini-2.5-flash', apiVersion: 'v1beta' },
+  { model: 'gemini-2.0-flash', apiVersion: 'v1beta' },
+  { model: 'gemini-2.0-flash', apiVersion: 'v1' },
+  { model: 'gemini-2.5-flash-lite', apiVersion: 'v1beta' },
+  { model: 'gemini-2.0-flash-lite', apiVersion: 'v1beta' },
+  { model: 'gemini-2.5-pro', apiVersion: 'v1beta' },
+  { model: 'gemini-1.5-flash', apiVersion: 'v1' },
+  { model: 'gemini-1.5-flash-latest', apiVersion: 'v1beta' },
+  { model: 'gemini-1.5-pro', apiVersion: 'v1' },
+];
+
+class InvalidApiKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidApiKeyError';
+  }
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return String(err);
+}
+
+function isInvalidApiKeyMessage(message: string): boolean {
+  return message.includes('API_KEY_INVALID') || message.includes('API key not valid');
+}
+
+function isRecoverableModelError(message: string): boolean {
+  return (
+    message.includes('404') ||
+    message.includes('429') ||
+    message.includes('not found') ||
+    message.includes('is not supported') ||
+    message.includes('Resource has been exhausted') ||
+    message.includes('quota')
+  );
+}
+
+function parseProposedRule(rawText: string): ProposedRule | undefined {
+  const jsonMatch = rawText.match(/```json\s*([\s\S]*?)\s*```/);
+  if (!jsonMatch?.[1]) return undefined;
+
+  try {
+    const parsed = JSON.parse(jsonMatch[1]) as Partial<Record<string, unknown>>;
+    if (parsed.name && parsed.pattern) {
+      return {
+        name: String(parsed.name),
+        description: String(parsed.description || 'Custom rule proposed by CLOAK AI'),
+        pattern: String(parsed.pattern),
+        sampleMatch: String(parsed.sampleMatch || ''),
+        explanation: 'Review the proposed regular expression pattern before applying.',
+      };
+    }
+  } catch {
+    // Non-JSON or partial markdown block: treat as conversational text only
+  }
+  return undefined;
+}
+
+function formatPromptContext(validated: SanitizedAIPayload): string {
+  const historySection =
+    validated.conversationHistory && validated.conversationHistory.length > 0
+      ? `\nRECENT SANITIZED CONVERSATION HISTORY:\n${validated.conversationHistory
+          .map((t) => `${t.role === 'user' ? 'User' : 'CLOAK AI'}: ${t.text}`)
+          .join('\n')}\n`
+      : '';
+
+  const { context } = validated;
+  return `
+ACTIVE REDACTION CONTEXT (METADATA ONLY — ZERO RAW PII):
+- Active Mode: ${context.activeRedactionMode}
+- Total Detected Entities: ${context.totalEntitiesDetected}
+- Category Breakdown: ${JSON.stringify(context.detectedCategoryCounts)}
+- Verification Cleanliness: ${context.verificationStatus}
+- Active Custom Rules: [${context.activeCustomRuleNames.join(', ')}]
+${context.heatmapSummary ? `- Privacy Heatmap Summary: ${JSON.stringify(context.heatmapSummary)}` : ''}
+${context.reidentificationSummary ? `- Re-identification Risk Summary: ${JSON.stringify(context.reidentificationSummary)}` : ''}
+${context.assessmentSummary ? `- Unified Privacy Assessment: ${JSON.stringify(context.assessmentSummary)}` : ''}
+${context.sanitizedSnippet ? `- Sanitized Excerpt: "${context.sanitizedSnippet}"` : ''}
+${historySection}
+USER QUESTION:
+${validated.userPrompt}
+`;
+}
+
+/**
+ * Client-side Gemini wrapper that enforces the Zod Zero-PII boundary
+ * and automatically discovers & falls back across enabled Gemini models.
+ */
 export class CloakAIClient {
   private genAI: GoogleGenerativeAI | null = null;
   private apiKey: string = '';
@@ -56,12 +149,7 @@ export class CloakAIClient {
       return;
     }
     this.apiKey = trimmed;
-    if (this.apiKey) {
-      this.genAI = new GoogleGenerativeAI(this.apiKey);
-    } else {
-      this.genAI = null;
-    }
-    // Reset cached routing when key changes
+    this.genAI = this.apiKey ? new GoogleGenerativeAI(this.apiKey) : null;
     this.activeWorkingModel = null;
     this.activeWorkingApiVersion = null;
     this.discoveredCandidates = null;
@@ -89,9 +177,6 @@ export class CloakAIClient {
     return this.userSelectedModel !== 'auto' ? this.userSelectedModel : 'Auto-Detect (Gemini Flash)';
   }
 
-  /**
-   * Dynamically queries Google AI's ListModels API to discover models enabled for the active key.
-   */
   private async discoverAvailableModels(): Promise<ModelCandidate[]> {
     if (!this.apiKey) return [];
     if (this.discoveredCandidates && this.discoveredForKey === this.apiKey) {
@@ -107,6 +192,7 @@ export class CloakAIClient {
           `https://generativelanguage.googleapis.com/${ver}/models?key=${encodeURIComponent(this.apiKey)}`
         );
         if (!resp.ok) continue;
+
         const data = (await resp.json()) as {
           models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
         };
@@ -119,7 +205,6 @@ export class CloakAIClient {
             m.supportedGenerationMethods.includes('generateContent')
           ) {
             const cleanName = m.name.replace(/^models\//, '');
-            // Skip embedding, tts, image-only, or experimental robotics models
             if (
               cleanName.includes('gemini') &&
               !cleanName.includes('embedding') &&
@@ -132,11 +217,10 @@ export class CloakAIClient {
           }
         }
       } catch {
-        // Ignore network/fetch errors and rely on static fallback list
+        // Network failures fall back to static candidate chain
       }
     }
 
-    // Sort discovered models by preferred fast/reliable order
     found.sort((a, b) => {
       const idxA = PREFERRED_MODEL_ORDER.findIndex((p) => a.model.startsWith(p));
       const idxB = PREFERRED_MODEL_ORDER.findIndex((p) => b.model.startsWith(p));
@@ -151,9 +235,6 @@ export class CloakAIClient {
     return found;
   }
 
-  /**
-   * Returns prioritized list of candidate models and endpoints to try
-   */
   private async getCandidateModels(): Promise<ModelCandidate[]> {
     const list: ModelCandidate[] = [];
     const pushUnique = (cand: ModelCandidate) => {
@@ -162,13 +243,11 @@ export class CloakAIClient {
       }
     };
 
-    // 1. User-selected model first
     if (this.userSelectedModel && this.userSelectedModel !== 'auto') {
       pushUnique({ model: this.userSelectedModel, apiVersion: 'v1beta' });
       pushUnique({ model: this.userSelectedModel, apiVersion: 'v1' });
     }
 
-    // 2. Previously verified working model
     if (this.activeWorkingModel) {
       pushUnique({
         model: this.activeWorkingModel,
@@ -176,207 +255,138 @@ export class CloakAIClient {
       });
     }
 
-    // 3. Dynamically discovered models from the user's API key
     const discovered = await this.discoverAvailableModels();
     for (const d of discovered.slice(0, 8)) {
       pushUnique(d);
     }
 
-    // 4. Static fallback chain covering modern 2.5 / 2.0 / 1.5 releases
-    const defaultCandidates: ModelCandidate[] = [
-      { model: 'gemini-2.5-flash', apiVersion: 'v1beta' },
-      { model: 'gemini-2.0-flash', apiVersion: 'v1beta' },
-      { model: 'gemini-2.0-flash', apiVersion: 'v1' },
-      { model: 'gemini-2.5-flash-lite', apiVersion: 'v1beta' },
-      { model: 'gemini-2.0-flash-lite', apiVersion: 'v1beta' },
-      { model: 'gemini-2.5-pro', apiVersion: 'v1beta' },
-      { model: 'gemini-1.5-flash', apiVersion: 'v1' },
-      { model: 'gemini-1.5-flash-latest', apiVersion: 'v1beta' },
-      { model: 'gemini-1.5-pro', apiVersion: 'v1' },
-    ];
-
-    for (const c of defaultCandidates) {
+    for (const c of STATIC_FALLBACK_CANDIDATES) {
       pushUnique(c);
     }
 
     return list;
   }
 
-  /**
-   * Tests the connection with a lightweight prompt
-   */
+  private async executeWithModelFallback<T>(
+    runCandidate: (client: GoogleGenerativeAI, candidate: ModelCandidate) => Promise<T | null>
+  ): Promise<{ result: T; candidate: ModelCandidate }> {
+    if (!this.genAI || !this.apiKey) {
+      throw new Error(
+        'Gemini API key is not configured. Please add your key in the banner above to enable Privacy Intelligence.'
+      );
+    }
+
+    const candidates = await this.getCandidateModels();
+    let lastError: unknown = null;
+
+    for (const candidate of candidates) {
+      try {
+        const result = await runCandidate(this.genAI, candidate);
+        if (result !== null) {
+          this.activeWorkingModel = candidate.model;
+          this.activeWorkingApiVersion = candidate.apiVersion || 'v1beta';
+          return { result, candidate };
+        }
+      } catch (err: unknown) {
+        lastError = err;
+        const msg = extractErrorMessage(err);
+
+        if (isInvalidApiKeyMessage(msg)) {
+          throw new InvalidApiKeyError(
+            'Invalid Google Gemini API key. Please verify your API key in Google AI Studio.'
+          );
+        }
+
+        if (isRecoverableModelError(msg)) {
+          console.warn(
+            `[CLOAK AI] Model ${candidate.model} (${candidate.apiVersion || 'default'}) unavailable: ${msg}. Trying next candidate...`
+          );
+        }
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(lastError ? extractErrorMessage(lastError) : 'Failed to reach any Gemini model.');
+  }
+
+  /** Verifies that the configured Gemini API key can reach at least one active model. */
   public async testConnection(): Promise<{ success: boolean; model: string; message: string }> {
     if (!this.genAI || !this.apiKey) {
       return { success: false, model: '', message: 'No API key provided.' };
     }
 
-    const candidates = await this.getCandidateModels();
-    let lastError: any = null;
-
-    for (const cand of candidates) {
-      try {
-        const model = this.genAI.getGenerativeModel(
+    try {
+      const { candidate } = await this.executeWithModelFallback(async (client, cand) => {
+        const model = client.getGenerativeModel(
           { model: cand.model },
           cand.apiVersion ? { apiVersion: cand.apiVersion } : undefined
         );
-
         const res = await model.generateContent('Reply with the word "Connected"');
-        const text = res.response.text();
-        if (text) {
-          this.activeWorkingModel = cand.model;
-          this.activeWorkingApiVersion = cand.apiVersion || 'v1beta';
-          return {
-            success: true,
-            model: `${cand.model} (${cand.apiVersion || 'v1beta'})`,
-            message: 'Connection verified successfully.',
-          };
-        }
-      } catch (err: any) {
-        lastError = err;
-        const msg = String(err?.message || '');
-        if (msg.includes('API_KEY_INVALID') || msg.includes('API key not valid')) {
-          return {
-            success: false,
-            model: cand.model,
-            message: 'Invalid Google Gemini API key. Please check your credentials.',
-          };
-        }
-        continue;
-      }
-    }
+        return res.response.text() || null;
+      });
 
-    return {
-      success: false,
-      model: '',
-      message: lastError ? String(lastError.message || lastError) : 'Failed to reach any Gemini model.',
-    };
+      return {
+        success: true,
+        model: `${candidate.model} (${candidate.apiVersion || 'v1beta'})`,
+        message: 'Connection verified successfully.',
+      };
+    } catch (err: unknown) {
+      return {
+        success: false,
+        model: '',
+        message: extractErrorMessage(err),
+      };
+    }
   }
 
   /**
-   * Generates response strictly enforcing the zero-PII boundary with Zod validation
-   * Uses dynamic model discovery + resilient fallback + multi-turn sanitized chat recall
+   * Sends a strictly Zod-validated sanitized metadata payload and recent redacted
+   * conversation turns to Gemini, never exposing raw documents or PII.
    */
   public async queryPrivacyIntelligence(payload: SanitizedAIPayload): Promise<{
     text: string;
     proposedRule?: ProposedRule;
     modelUsed?: string;
   }> {
-    // 1. Enforce strict Zod boundary validation before making any network request
     const validated = SanitizedAIPayloadSchema.parse(payload);
+    const promptContext = formatPromptContext(validated);
 
-    if (!this.genAI) {
+    try {
+      const { result: rawText, candidate } = await this.executeWithModelFallback(
+        async (client, cand) => {
+          const supportsSystemInstruction = cand.model !== 'gemini-pro';
+          const model = client.getGenerativeModel(
+            {
+              model: cand.model,
+              systemInstruction: supportsSystemInstruction ? SYSTEM_INSTRUCTION : undefined,
+            },
+            cand.apiVersion ? { apiVersion: cand.apiVersion } : undefined
+          );
+
+          const promptToSend = supportsSystemInstruction
+            ? promptContext
+            : `${SYSTEM_INSTRUCTION}\n\n${promptContext}`;
+
+          const response = await model.generateContent(promptToSend);
+          return response.response.text();
+        }
+      );
+
+      return {
+        text: rawText,
+        proposedRule: parseProposedRule(rawText),
+        modelUsed: `${candidate.model} (${candidate.apiVersion || 'v1beta'})`,
+      };
+    } catch (err: unknown) {
+      if (err instanceof InvalidApiKeyError) {
+        throw err;
+      }
+      const errorDetails = extractErrorMessage(err);
       throw new Error(
-        'Gemini API key is not configured. Please add your key in the banner above to enable Privacy Intelligence.'
+        `Failed to connect to Google Gemini models. Details: ${errorDetails}. Please ensure your API key is active in Google AI Studio.`
       );
     }
-
-    const historySection =
-      validated.conversationHistory && validated.conversationHistory.length > 0
-        ? `\nRECENT SANITIZED CONVERSATION HISTORY:\n${validated.conversationHistory
-            .map((t) => `${t.role === 'user' ? 'User' : 'CLOAK AI'}: ${t.text}`)
-            .join('\n')}\n`
-        : '';
-
-    const promptContext = `
-ACTIVE REDACTION CONTEXT (METADATA ONLY — ZERO RAW PII):
-- Active Mode: ${validated.context.activeRedactionMode}
-- Total Detected Entities: ${validated.context.totalEntitiesDetected}
-- Category Breakdown: ${JSON.stringify(validated.context.detectedCategoryCounts)}
-- Verification Cleanliness: ${validated.context.verificationStatus}
-- Active Custom Rules: [${validated.context.activeCustomRuleNames.join(', ')}]
-${validated.context.heatmapSummary ? `- Privacy Heatmap Summary: ${JSON.stringify(validated.context.heatmapSummary)}` : ''}
-${validated.context.reidentificationSummary ? `- Re-identification Risk Summary: ${JSON.stringify(validated.context.reidentificationSummary)}` : ''}
-${validated.context.assessmentSummary ? `- Unified Privacy Assessment: ${JSON.stringify(validated.context.assessmentSummary)}` : ''}
-${validated.context.sanitizedSnippet ? `- Sanitized Excerpt: "${validated.context.sanitizedSnippet}"` : ''}
-${historySection}
-USER QUESTION:
-${validated.userPrompt}
-`;
-
-    const candidates = await this.getCandidateModels();
-    let lastError: any = null;
-
-    for (const candidate of candidates) {
-      try {
-        const supportsSystemInstruction = candidate.model !== 'gemini-pro';
-
-        const model = this.genAI.getGenerativeModel(
-          {
-            model: candidate.model,
-            systemInstruction: supportsSystemInstruction ? SYSTEM_INSTRUCTION : undefined,
-          },
-          candidate.apiVersion ? { apiVersion: candidate.apiVersion } : undefined
-        );
-
-        const promptToSend = supportsSystemInstruction
-          ? promptContext
-          : `${SYSTEM_INSTRUCTION}\n\n${promptContext}`;
-
-        const response = await model.generateContent(promptToSend);
-        const rawText = response.response.text();
-
-        // Remember verified working configuration
-        this.activeWorkingModel = candidate.model;
-        this.activeWorkingApiVersion = candidate.apiVersion || 'v1beta';
-
-        // Check if the AI proposed a structured custom rule in JSON
-        let proposedRule: ProposedRule | undefined;
-        const jsonMatch = rawText.match(/```json\s*([\s\S]*?)\s*```/);
-
-        if (jsonMatch && jsonMatch[1]) {
-          try {
-            const parsed = JSON.parse(jsonMatch[1]);
-            if (parsed.name && parsed.pattern) {
-              proposedRule = {
-                name: String(parsed.name),
-                description: String(parsed.description || 'Custom rule proposed by CLOAK AI'),
-                pattern: String(parsed.pattern),
-                sampleMatch: String(parsed.sampleMatch || ''),
-                explanation: 'Review the proposed regular expression pattern before applying.',
-              };
-            }
-          } catch {
-            // Fallback: regular message without structured rule
-          }
-        }
-
-        return {
-          text: rawText,
-          proposedRule,
-          modelUsed: `${candidate.model} (${candidate.apiVersion || 'v1beta'})`,
-        };
-      } catch (err: any) {
-        lastError = err;
-        const msg = String(err?.message || '');
-
-        // If API key itself is invalid, stop immediately
-        if (msg.includes('API_KEY_INVALID') || msg.includes('API key not valid')) {
-          throw new Error('Invalid Google Gemini API key. Please verify your API key in Google AI Studio.');
-        }
-
-        // Continue through fallback chain for 404 / unsupported / 429 quota limits
-        if (
-          msg.includes('404') ||
-          msg.includes('429') ||
-          msg.includes('not found') ||
-          msg.includes('is not supported') ||
-          msg.includes('Resource has been exhausted') ||
-          msg.includes('quota')
-        ) {
-          console.warn(
-            `[CLOAK AI] Model ${candidate.model} (${candidate.apiVersion || 'default'}) unavailable: ${msg}. Trying next candidate...`
-          );
-          continue;
-        }
-
-        continue;
-      }
-    }
-
-    const errorDetails = lastError instanceof Error ? lastError.message : String(lastError);
-    throw new Error(
-      `Failed to connect to Google Gemini models. Details: ${errorDetails}. Please ensure your API key is active in Google AI Studio.`
-    );
   }
 }
 

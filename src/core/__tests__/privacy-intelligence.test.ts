@@ -7,6 +7,8 @@ import { generatePrivacyHeatmap } from '../analysis/heatmap';
 import { analyzeReidentificationRisk } from '../analysis/reidentification';
 import { buildUnifiedPrivacyAssessment } from '../verification/assessment';
 import { SanitizedAIPayloadSchema } from '../../types/ai';
+import { ALL_PII_CATEGORIES, createEmptyCategoryCounts } from '../../types/pii';
+import { buildSanitizedAIPayload } from '../../ai/payload-builder';
 import { ENTERPRISE_SAMPLE_DOCUMENT } from '../../sample-data/enterprise-sample';
 
 test('Scenario 1: Direct PII detection (Email, Phone, PAN, Aadhaar, Credit Card, IPv4, IPv6)', () => {
@@ -185,4 +187,45 @@ test('Scenario 5: Post-sanitization verification, heatmap recalculation, pseudon
     },
   });
   assert.equal(aiPayload.context.assessmentSummary?.finalStatus, 'HIGH RESIDUAL RISK');
+});
+
+test('Scenario 6: Canonical category initialization & Zero-PII AI payload builder', () => {
+  const counts = createEmptyCategoryCounts();
+  assert.equal(Object.keys(counts).length, ALL_PII_CATEGORIES.length);
+  for (const cat of ALL_PII_CATEGORIES) {
+    assert.equal(counts[cat], 0);
+  }
+
+  const payload = buildSanitizedAIPayload({
+    prompt: 'Summarize risk',
+    messages: [
+      { id: 'welcome', sender: 'assistant', text: 'Welcome', timestamp: 1 },
+      { id: 'msg_err_1', sender: 'assistant', text: '⚠️ Error: rate limited', timestamp: 2 },
+      { id: 'msg_user_1', sender: 'user', text: 'Why is risk high?', timestamp: 3 },
+      { id: 'msg_ai_1', sender: 'assistant', text: 'Multiple critical entities detected.', timestamp: 4 },
+    ],
+    result: null,
+    customRules: [
+      {
+        id: 'r1',
+        name: 'Internal ID',
+        description: 'Matches EMP IDs',
+        pattern: 'EMP-\\d+',
+        category: 'custom',
+        confidence: 'high',
+        enabled: true,
+        createdAt: 100,
+      },
+    ],
+  });
+
+  const validated = SanitizedAIPayloadSchema.parse(payload);
+  assert.equal(validated.conversationHistory?.length, 2);
+  assert.deepEqual(validated.context.activeCustomRuleNames, ['Internal ID']);
+  assert.throws(() =>
+    SanitizedAIPayloadSchema.parse({
+      ...payload,
+      userPrompt: '',
+    })
+  );
 });

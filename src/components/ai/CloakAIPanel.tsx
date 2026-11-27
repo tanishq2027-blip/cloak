@@ -16,6 +16,7 @@ import { SanitizationResult } from '@/types/audit';
 import { CustomRule } from '@/types/rules';
 import { AIActivityLogEntry, AIChatMessage, ProposedRule } from '@/types/ai';
 import { cloakAIClient } from '@/ai/client';
+import { buildSanitizedAIPayload } from '@/ai/payload-builder';
 import { Button } from '@/components/common/Button';
 import { ChatMessageContent } from './ChatMessageContent';
 
@@ -25,6 +26,38 @@ export const WELCOME_CHAT_MESSAGE: AIChatMessage = {
   text: `Hello! I am **CLOAK AI**, your client-side Privacy Intelligence Assistant.\n\n🔒 **Guaranteed Zero-PII Boundary**: I only receive sanitized text, entity counts, heatmaps, and rule schemas through a strict Zod validation guard. Your raw documents never leave your machine.\n\nHow can I help you? You can ask me to:\n- **Explain detections & heatmaps** (e.g., "Why is my document classified as high risk?")\n- **Reduce re-identification risk** (e.g., "How can I generalize indirect attributes?")\n- **Recommend redaction modes** for your sharing scenario\n- **Propose a custom rule** (e.g., "Write a regex for Employee IDs EMP-12345")`,
   timestamp: Date.now(),
 };
+
+const QUICK_PROMPTS = [
+  {
+    label: 'Why is risk high & top section?',
+    prompt:
+      'Why is my document classified at its current risk level, and which section has the most sensitive information?',
+  },
+  {
+    label: 'Reduce re-identification risk',
+    prompt: 'How can I reduce re-identification risk in the sanitized output?',
+  },
+  {
+    label: 'Compare assessments',
+    prompt:
+      'Compare the original and sanitized privacy assessments and recommend a safer redaction strategy.',
+  },
+  {
+    label: 'Propose EMP rule',
+    prompt: 'Propose a custom detection rule for employee IDs formatted as EMP-12345.',
+  },
+];
+
+function classifyAIAction(
+  prompt: string,
+  hasProposedRule: boolean
+): AIActivityLogEntry['aiActionType'] {
+  if (hasProposedRule) return 'propose_rule';
+  const lower = prompt.toLowerCase();
+  if (lower.includes('mode')) return 'recommend_mode';
+  if (lower.includes('why') || lower.includes('explain')) return 'explain_detection';
+  return 'privacy_audit';
+}
 
 export interface CloakAIPanelProps {
   result: SanitizationResult | null;
@@ -61,6 +94,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
   const [isTestingKey, setIsTestingKey] = useState(false);
   const [testStatus, setTestStatus] = useState<{ success: boolean; message: string } | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
+  const [approvedRuleIds, setApprovedRuleIds] = useState<Set<string>>(new Set());
 
   const [internalMessages, setInternalMessages] = useState<AIChatMessage[]>([WELCOME_CHAT_MESSAGE]);
   const messages = controlledMessages ?? internalMessages;
@@ -90,7 +124,9 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     cloakAIClient.setApiKey(trimmed);
     setIsKeySaved(Boolean(trimmed));
     setShowKeyEditor(!trimmed);
-    setTestStatus(null);
+    setTestStatus(
+      trimmed ? null : { success: false, message: 'Enter a valid Google Gemini API key.' }
+    );
   };
 
   const handleModelChange = (model: string) => {
@@ -103,9 +139,10 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     const activeKey = keyInput.trim() || apiKey.trim();
     if (!activeKey) {
       setShowKeyEditor(true);
-      alert('Please enter a Google Gemini API Key first.');
+      setTestStatus({ success: false, message: 'Please enter a Google Gemini API key first.' });
       return;
     }
+
     setIsTestingKey(true);
     setTestStatus(null);
     cloakAIClient.setApiKey(activeKey);
@@ -147,6 +184,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
 
     if (!cloakAIClient.hasApiKey()) {
       setShowKeyEditor(true);
+      setTestStatus({ success: false, message: 'Configure your Gemini API key before querying.' });
       return;
     }
 
@@ -157,14 +195,12 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
       timestamp: Date.now(),
     };
 
-    // Build recent multi-turn sanitized conversation history (exclude welcome & errors)
-    const recentHistory = messages
-      .filter((m) => m.id !== 'welcome' && !m.id.startsWith('msg_err_'))
-      .slice(-8)
-      .map((m) => ({
-        role: m.sender,
-        text: m.text.slice(0, 1800),
-      }));
+    const payload = buildSanitizedAIPayload({
+      prompt,
+      messages,
+      result,
+      customRules,
+    });
 
     setMessages((prev) => [...prev, userMsg]);
     setInputPrompt('');
@@ -172,76 +208,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     setLastFailedPrompt(null);
 
     try {
-      const categoryCounts: Record<string, number> = {};
-      result?.entities.forEach((e) => {
-        if (!e.excluded) {
-          categoryCounts[e.category] = (categoryCounts[e.category] || 0) + 1;
-        }
-      });
-
-      const sanitizedSnippet = result?.sanitizedText
-        ? result.sanitizedText.slice(0, 800)
-        : undefined;
-
-      const heatmapSummary = result?.heatmap
-        ? {
-            overallRiskLevel: result.heatmap.overallRiskLevel,
-            overallScore: result.heatmap.overallScore,
-            severityCounts: result.heatmap.severityCounts,
-            topRiskSections: result.heatmap.sections
-              .filter((s) => s.entityCount > 0)
-              .sort((a, b) => b.riskScore - a.riskScore)
-              .slice(0, 5)
-              .map((s) => ({
-                title: s.title.slice(0, 100),
-                riskLevel: s.riskLevel,
-                entityCount: s.entityCount,
-                rationale: s.rationale.slice(0, 220),
-              })),
-          }
-        : undefined;
-
-      const reidentificationSummary =
-        result?.reidentificationPre && result?.reidentificationPost
-          ? {
-              preRiskLevel: result.reidentificationPre.riskLevel,
-              postRiskLevel: result.reidentificationPost.riskLevel,
-              combinationCount: result.reidentificationPost.combinationCount,
-              findings: result.reidentificationPost.findings.slice(0, 8).map((f) => ({
-                title: f.title.slice(0, 100),
-                severity: f.severity,
-                redactedEvidence: f.redactedEvidence.slice(0, 220),
-                recommendation: f.recommendation.slice(0, 220),
-              })),
-            }
-          : undefined;
-
-      const assessmentSummary = result?.assessment
-        ? {
-            finalStatus: result.assessment.finalStatus,
-            classificationReasons: result.assessment.classificationReasons.slice(0, 5),
-            remainingDetectablePII: result.assessment.sanitizedSummary.remainingDetectablePII,
-            remainingContextualFindings:
-              result.assessment.sanitizedSummary.remainingContextualFindings,
-            redactionRecommendations: result.assessment.redactionRecommendations.slice(0, 5),
-          }
-        : undefined;
-
-      const aiResponse = await cloakAIClient.queryPrivacyIntelligence({
-        userPrompt: prompt,
-        conversationHistory: recentHistory,
-        context: {
-          activeRedactionMode: result?.redactionMode || 'full_mask',
-          detectedCategoryCounts: categoryCounts,
-          totalEntitiesDetected: result?.entities.filter((e) => !e.excluded).length || 0,
-          sanitizedSnippet,
-          verificationStatus: result?.verification.verifiedClean ? 'passed' : 'pending',
-          activeCustomRuleNames: customRules.filter((r) => r.enabled).map((r) => r.name),
-          heatmapSummary,
-          reidentificationSummary,
-          assessmentSummary,
-        },
-      });
+      const aiResponse = await cloakAIClient.queryPrivacyIntelligence(payload);
 
       const assistantMsg: AIChatMessage = {
         id: `msg_ai_${Date.now()}`,
@@ -254,23 +221,15 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
 
       setMessages((prev) => [...prev, assistantMsg]);
 
-      const logEntry: AIActivityLogEntry = {
+      onSaveAILog({
         id: `ai_log_${Date.now()}`,
         timestamp: Date.now(),
         userRequest: prompt,
-        aiActionType: aiResponse.proposedRule
-          ? 'propose_rule'
-          : prompt.toLowerCase().includes('mode')
-          ? 'recommend_mode'
-          : prompt.toLowerCase().includes('why') || prompt.toLowerCase().includes('explain')
-          ? 'explain_detection'
-          : 'privacy_audit',
+        aiActionType: classifyAIAction(prompt, Boolean(aiResponse.proposedRule)),
         status: aiResponse.proposedRule ? 'proposed' : 'completed',
         proposedRule: aiResponse.proposedRule,
         aiResponseSummary: aiResponse.text.slice(0, 150),
-      };
-
-      onSaveAILog(logEntry);
+      });
     } catch (err) {
       setLastFailedPrompt(prompt);
       const rawError = err instanceof Error ? err.message : 'Failed to query Gemini API';
@@ -288,7 +247,9 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     }
   };
 
-  const handleApproveRule = (rule: ProposedRule) => {
+  const handleApproveRule = (messageId: string, rule: ProposedRule) => {
+    if (approvedRuleIds.has(messageId)) return;
+
     const newRule: CustomRule = {
       id: `rule_ai_${Date.now()}`,
       name: rule.name,
@@ -301,7 +262,11 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
     };
 
     onApplyProposedRule(newRule);
-    alert(`Custom rule "${rule.name}" approved and added to your active rules!`);
+    setApprovedRuleIds((prev) => new Set(prev).add(messageId));
+    setTestStatus({
+      success: true,
+      message: `Custom rule "${rule.name}" added to active rules.`,
+    });
   };
 
   return (
@@ -340,7 +305,6 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
             </button>
           )}
 
-          {/* Tab Switcher */}
           <div className="flex bg-white p-0.5 rounded-md border border-[#E5E2DC] text-xs">
             <button
               type="button"
@@ -474,11 +438,11 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
       {/* Main Tab Content */}
       {activeTab === 'chat' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white">
-          {/* Chat Messages Log */}
           <div className="flex-1 min-h-0 p-5 overflow-y-auto space-y-4 custom-scrollbar">
             {messages.map((msg) => {
               const isError = msg.id.startsWith('msg_err_');
               const isUser = msg.sender === 'user';
+              const isRuleApproved = approvedRuleIds.has(msg.id);
 
               return (
                 <div
@@ -518,7 +482,9 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                         <div className="p-3 bg-white rounded-md border border-[#E5E2DC] text-xs text-[#57534E] space-y-1">
                           <p className="font-semibold text-[#1C1917]">Diagnostic Guidance:</p>
                           <p>
-                            CLOAK automatically queries Google&apos;s <span className="font-mono text-[#3D7A5A]">ListModels</span> API for active models on your key. If you hit a rate limit or key error, click Test Connection above or switch to <span className="font-mono text-[#1C1917]">Auto-Detect</span>.
+                            CLOAK automatically queries Google&apos;s{' '}
+                            <span className="font-mono text-[#3D7A5A]">ListModels</span> API for active models on your key. If you hit a rate limit or key error, click Test Connection above or switch to{' '}
+                            <span className="font-mono text-[#1C1917]">Auto-Detect</span>.
                           </p>
                         </div>
                         {lastFailedPrompt && (
@@ -538,14 +504,15 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                       <ChatMessageContent content={msg.text} isUser={isUser} />
                     )}
 
-                    {/* Proposed Rule Card (Approve & Apply) */}
                     {msg.proposedRule && (
                       <div className="mt-3 p-4 bg-white border border-[#E5E2DC] rounded-md space-y-2.5">
                         <div className="flex items-center justify-between">
                           <span className="text-xs font-mono font-bold text-[#C85A32] uppercase tracking-wider">
                             Proposed Rule: {msg.proposedRule.name}
                           </span>
-                          <span className="text-[10px] font-mono text-[#57534E]">Requires Approval</span>
+                          <span className="text-[10px] font-mono text-[#57534E]">
+                            {isRuleApproved ? 'Active in Rules' : 'Requires Approval'}
+                          </span>
                         </div>
                         <div className="p-2.5 bg-[#F3F1EC] rounded font-mono text-[#3D7A5A] text-xs border border-[#E5E2DC] overflow-x-auto">
                           /{msg.proposedRule.pattern}/g
@@ -555,12 +522,13 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                         </p>
                         <div className="flex justify-end pt-1">
                           <Button
-                            variant="primary"
+                            variant={isRuleApproved ? 'secondary' : 'primary'}
                             size="sm"
-                            onClick={() => handleApproveRule(msg.proposedRule!)}
+                            disabled={isRuleApproved}
+                            onClick={() => handleApproveRule(msg.id, msg.proposedRule!)}
                             icon={<CheckCircle2 className="w-3.5 h-3.5" />}
                           >
-                            Approve & Apply Rule
+                            {isRuleApproved ? 'Approved & Applied' : 'Approve & Apply Rule'}
                           </Button>
                         </div>
                       </div>
@@ -571,7 +539,7 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
                         isUser ? 'text-white/75' : 'text-[#57534E]/70'
                       }`}
                     >
-                      <span>{msg.modelUsed ? msg.modelUsed : ''}</span>
+                      <span>{msg.modelUsed || ''}</span>
                       <span>
                         {new Date(msg.timestamp).toLocaleTimeString([], {
                           hour: '2-digit',
@@ -604,42 +572,16 @@ export const CloakAIPanel: React.FC<CloakAIPanelProps> = ({
               <Sparkles className="w-3.5 h-3.5 text-[#C85A32]" />
               Suggestions:
             </span>
-            <button
-              type="button"
-              onClick={() =>
-                handleSendPrompt('Why is my document classified at its current risk level, and which section has the most sensitive information?')
-              }
-              className="px-3 py-1 rounded-md bg-white hover:bg-[#F3F1EC] text-[#1C1917] shrink-0 border border-[#E5E2DC] text-xs transition-colors btn-tactile"
-            >
-              Why is risk high & top section?
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                handleSendPrompt('How can I reduce re-identification risk in the sanitized output?')
-              }
-              className="px-3 py-1 rounded-md bg-white hover:bg-[#F3F1EC] text-[#1C1917] shrink-0 border border-[#E5E2DC] text-xs transition-colors btn-tactile"
-            >
-              Reduce re-identification risk
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                handleSendPrompt('Compare the original and sanitized privacy assessments and recommend a safer redaction strategy.')
-              }
-              className="px-3 py-1 rounded-md bg-white hover:bg-[#F3F1EC] text-[#1C1917] shrink-0 border border-[#E5E2DC] text-xs transition-colors btn-tactile"
-            >
-              Compare assessments
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                handleSendPrompt('Propose a custom detection rule for employee IDs formatted as EMP-12345.')
-              }
-              className="px-3 py-1 rounded-md bg-white hover:bg-[#F3F1EC] text-[#1C1917] shrink-0 border border-[#E5E2DC] text-xs transition-colors btn-tactile"
-            >
-              Propose EMP rule
-            </button>
+            {QUICK_PROMPTS.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => handleSendPrompt(item.prompt)}
+                className="px-3 py-1 rounded-md bg-white hover:bg-[#F3F1EC] text-[#1C1917] shrink-0 border border-[#E5E2DC] text-xs transition-colors btn-tactile"
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
 
           {/* Chat Input Bar */}

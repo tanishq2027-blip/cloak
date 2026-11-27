@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { InputPanel } from './InputPanel';
 import { DetectionPanel } from './DetectionPanel';
 import { OutputPanel } from './OutputPanel';
@@ -9,6 +10,7 @@ import { CustomRule } from '@/types/rules';
 import { StageProgress } from '@/types/worker';
 import { sanitizerWorkerClient } from '@/workers/worker-client';
 import { detectPII } from '@/core/detection/detector';
+import { readFileAsText } from '@/utils/download';
 import { ENTERPRISE_SAMPLE_DOCUMENT } from '@/sample-data/enterprise-sample';
 
 export interface WorkspaceProps {
@@ -28,19 +30,22 @@ export const Workspace: React.FC<WorkspaceProps> = ({
   onNavigateToIntelligence,
   currentResult,
 }) => {
-  const [inputText, setInputText] = useState(currentResult?.originalText || ENTERPRISE_SAMPLE_DOCUMENT);
-  const [fileName, setFileName] = useState<string | undefined>(currentResult?.fileName || 'incident_report.txt');
+  const [inputText, setInputText] = useState(
+    currentResult?.originalText || ENTERPRISE_SAMPLE_DOCUMENT
+  );
+  const [fileName, setFileName] = useState<string | undefined>(
+    currentResult?.fileName || 'incident_report.txt'
+  );
   const [mode, setMode] = useState<RedactionMode>(currentResult?.redactionMode || 'full_mask');
   const [liveEntities, setLiveEntities] = useState<PIIEntity[]>(currentResult?.entities || []);
   const [excludedEntityIds, setExcludedEntityIds] = useState<Set<string>>(new Set());
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Web Worker processing state
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState<StageProgress | null>(null);
   const [workerResult, setWorkerResult] = useState<SanitizationResult | null>(currentResult);
   const [isComplete, setIsComplete] = useState(false);
 
-  // Sync when currentResult is updated externally (e.g. Express Dropzone or Landing Page)
   useEffect(() => {
     if (currentResult) {
       setWorkerResult(currentResult);
@@ -51,7 +56,6 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     }
   }, [currentResult]);
 
-  // Live quick pre-scan when input text changes (debounced in memory)
   useEffect(() => {
     if (!inputText.trim()) {
       setLiveEntities([]);
@@ -66,30 +70,20 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     return () => clearTimeout(timer);
   }, [inputText, customRules]);
 
-  // Keyboard shortcut: Cmd/Ctrl + Enter to sanitize
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-        if (inputText.trim() && !isProcessing) {
-          handleTriggerSanitize();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [inputText, isProcessing, mode, customRules, excludedEntityIds]);
-
-  const handleSelectFile = (file: File) => {
+  const handleSelectFile = async (file: File) => {
     setFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const content = e.target?.result as string;
+    setErrorMessage(null);
+    try {
+      const content = await readFileAsText(file);
       if (content) {
         setInputText(content);
         setWorkerResult(null);
+      } else {
+        setErrorMessage(`File "${file.name}" is empty.`);
       }
-    };
-    reader.readAsText(file);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to read file');
+    }
   };
 
   const handleToggleExclude = (entityId: string) => {
@@ -104,19 +98,21 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     });
   };
 
-  const handleTriggerSanitize = async () => {
+  const handleTriggerSanitize = async (modeOverride?: RedactionMode) => {
     if (!inputText.trim() || isProcessing) return;
 
+    const activeMode = modeOverride ?? mode;
     setIsProcessing(true);
     setIsComplete(false);
     setProgress(null);
+    setErrorMessage(null);
 
     try {
       const result = await sanitizerWorkerClient.runSanitization({
         id: `san_${Date.now()}`,
         text: inputText,
         fileName,
-        mode,
+        mode: activeMode,
         customRules,
         excludedEntityIds: Array.from(excludedEntityIds),
         onProgress: (p) => {
@@ -128,10 +124,24 @@ export const Workspace: React.FC<WorkspaceProps> = ({
       setIsComplete(true);
       onSanitizationComplete(result);
     } catch (err) {
-      alert(`Sanitization error: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unexpected sanitization worker error'
+      );
       setIsProcessing(false);
     }
   };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        if (inputText.trim() && !isProcessing) {
+          void handleTriggerSanitize();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [inputText, isProcessing, mode, customRules, excludedEntityIds]);
 
   const handleCancel = () => {
     sanitizerWorkerClient.cancel();
@@ -145,13 +155,32 @@ export const Workspace: React.FC<WorkspaceProps> = ({
     setLiveEntities([]);
     setWorkerResult(null);
     setExcludedEntityIds(new Set());
+    setErrorMessage(null);
   };
 
   return (
-    <div className="h-[calc(100vh-84px)] min-h-[540px] flex flex-col overflow-hidden">
+    <div className="h-[calc(100vh-84px)] min-h-[540px] flex flex-col overflow-hidden gap-3">
+      {errorMessage && (
+        <div
+          role="alert"
+          className="px-4 py-2 rounded-md bg-[#FCEEEC] border border-[#B9382C]/25 text-xs text-[#B9382C] flex items-center justify-between gap-3 shrink-0"
+        >
+          <span className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {errorMessage}
+          </span>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="text-[11px] font-mono underline hover:text-[#1C1917]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* 3-Panel Balanced Layout: Input (4) | Detections (4) | Output (4) */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5 overflow-hidden">
-        {/* Left Panel: Input Document */}
         <div className="lg:col-span-4 h-full min-h-0 overflow-hidden">
           <InputPanel
             text={inputText}
@@ -160,13 +189,12 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             onSelectFile={handleSelectFile}
             mode={mode}
             onChangeMode={setMode}
-            onSanitize={handleTriggerSanitize}
+            onSanitize={() => void handleTriggerSanitize()}
             isProcessing={isProcessing}
             onClear={handleClear}
           />
         </div>
 
-        {/* Center Panel: Detected Entities Stream */}
         <div className="lg:col-span-4 h-full min-h-0 overflow-hidden">
           <DetectionPanel
             entities={workerResult ? workerResult.entities : liveEntities}
@@ -175,7 +203,6 @@ export const Workspace: React.FC<WorkspaceProps> = ({
           />
         </div>
 
-        {/* Right Panel: Sanitized Output & Jump Links */}
         <div className="lg:col-span-4 h-full min-h-0 overflow-hidden">
           <OutputPanel
             result={workerResult}
@@ -184,13 +211,12 @@ export const Workspace: React.FC<WorkspaceProps> = ({
             onNavigateToIntelligence={onNavigateToIntelligence}
             onChangeMode={(newMode) => {
               setMode(newMode);
-              handleTriggerSanitize();
+              void handleTriggerSanitize(newMode);
             }}
           />
         </div>
       </div>
 
-      {/* 8-Stage Animated Processing Modal */}
       <ProcessingModal
         isOpen={isProcessing}
         progress={progress}
@@ -201,11 +227,11 @@ export const Workspace: React.FC<WorkspaceProps> = ({
         completionSummary={
           workerResult
             ? {
-              detected: workerResult.entities.length,
-              sanitized: workerResult.entities.filter((e) => !e.excluded).length,
-              remaining: workerResult.verification.totalRemainingMatches,
-              elapsedMs: workerResult.processingTimeMs,
-            }
+                detected: workerResult.entities.length,
+                sanitized: workerResult.entities.filter((e) => !e.excluded).length,
+                remaining: workerResult.verification.totalRemainingMatches,
+                elapsedMs: workerResult.processingTimeMs,
+              }
             : undefined
         }
         onViewResults={() => {

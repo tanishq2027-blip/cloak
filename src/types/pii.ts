@@ -17,6 +17,35 @@ export type PIICategory =
   | 'education'
   | 'custom';
 
+/** Canonical list of all supported structured, contextual, and custom PII categories. */
+export const ALL_PII_CATEGORIES: readonly PIICategory[] = [
+  'email',
+  'phone',
+  'ipv4',
+  'ipv6',
+  'pan',
+  'aadhaar',
+  'credit_card',
+  'person',
+  'address',
+  'organization',
+  'dob',
+  'medical_info',
+  'employee_id',
+  'passport',
+  'family_info',
+  'education',
+  'custom',
+];
+
+/** Initializes a zeroed count map keyed by every supported PIICategory. */
+export function createEmptyCategoryCounts(): Record<PIICategory, number> {
+  return ALL_PII_CATEGORIES.reduce((acc, category) => {
+    acc[category] = 0;
+    return acc;
+  }, {} as Record<PIICategory, number>);
+}
+
 export type ConfidenceScore = 'high' | 'medium' | 'low';
 
 export type RedactionMode = 'full_mask' | 'partial_mask' | 'pseudonymize';
