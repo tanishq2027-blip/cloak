@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Production & test build outputs
+dist/
+dist-ssr/
+.tmp-test/
+
+# Environment & sensitive files
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*secret*
+*credential*
+*.sqlite
+*.db
+
+# Local agent/plugin & security scan directories
+.agents/
+.gemini/
+strix_runs/
+
+# Logs & caches
+logs/
+*.log
+npm-debug.log*
+.eslintcache
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
